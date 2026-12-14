@@ -159,9 +159,17 @@ export async function prepare(options = {}) {
   fs.writeFileSync(plain(path.join(python, 'python314._pth')), 'python314.zip\n.\nLib/site-packages\n../../engine\n');
   for (const filename of ['electron/electron.exe', 'nsis/Bin/makensis.exe', 'winCodeSign/rcedit-x64.exe'])
     need(fs.statSync(plain(path.join(native, filename)), {throwIfNoEntry: false})?.isFile(), 'native layout missing: ' + filename);
-  // Import-only smoke: no app, browser, installer or user state.
+  // Exercise both native extensions without launching the app or reading user data.
   const smoke = path.join(work, 'runtime-smoke.py');
-  fs.writeFileSync(smoke, 'import sys, sqlite3, PIL, playwright, greenlet, pyee, typing_extensions\nassert sys.version_info[:3] == (3, 14, 8)\nprint("Runtime imports OK")\n', {flag: 'wx'});
+  fs.writeFileSync(smoke, [
+    'import sys, sqlite3, PIL, playwright, greenlet, pyee, typing_extensions',
+    'import cv2, numpy, importlib.metadata',
+    'assert sys.version_info[:3] == (3, 14, 8)',
+    ...runtime.wheels.map(wheel => 'assert importlib.metadata.version(' + JSON.stringify(wheel.name) + ') == ' + JSON.stringify(wheel.version)),
+    'points, descriptors = cv2.ORB_create().detectAndCompute(numpy.random.default_rng(42).integers(256, size=(256, 256), dtype=numpy.uint8), None)',
+    'assert points and descriptors is not None',
+    'print("Runtime imports OK")', ''
+  ].join('\n'), {flag: 'wx'});
   console.log(run(path.join(python, 'python.exe'), ['-I', '-B', smoke]).trim());
   need(run(path.join(sevenZip, '7z.exe'), ['i']).includes('26.04'), '7-Zip runtime version');
   // Scratch intermediates remain beside the output for the host's session-folder

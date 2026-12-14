@@ -187,6 +187,11 @@ def merge_evidence(path, result):
     CACHE.mkdir(parents=True, exist_ok=True)
     target = evidence_target(path)
     previous = json.loads(target.read_text(encoding='utf-8')) if target.exists() else {}
+    if result.get('provider') and 'fields' in result and (previous.get('discovery') or result.get('discovery')):
+        # Cover and run evidence belong to one specific provider result. A
+        # partial update (Lens, OCR, attempts) still retains the result.
+        for key in ('discovery', 'match_rule', 'name_spelling', 'cover_match', 'name_search', 'verified_evidence'):
+            previous.pop(key, None)
     result = dict(previous, **result, path=str(path))
     import storage
     storage.save(target,result)

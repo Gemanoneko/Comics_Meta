@@ -52,6 +52,8 @@ def reusable(result):
     - Metron's results carry the rule that accepted them, not a stamp: dropped when that rule's switch (or the
       spelling or revised-cover switch it used) is now off. A stamp change that only adds rules keeps them."""
     import pipeline_config
+    if ((result or {}).get('cover_match') or {}).get('comparison') == 'restricted_orb':
+        return False
     name=source_of(result)
     if name is None:return True
     if not pipeline_config.source_enabled(name):return False
@@ -63,9 +65,13 @@ def reusable(result):
         module=comicvine_search if name=='ComicVine search' else versedb
         return (result.get('name_search') or {}).get('rules')==module.rules_stamp()
     if name=='Metron':
+        # New routes depend on current run evidence and the actual cover.
+        # Do not recycle them after a config, neighbor, or index change.
+        if (result.get('discovery') or result.get('name_spelling') or
+                result.get('match_rule') in ('neighbors', 'filename', 'unique_yearless', 'yearless', 'collection_label')):
+            return False
         switch=RULE_SWITCHES.get(result.get('match_rule'))
         if switch and not pipeline_config.matching(switch):return False
-        if result.get('name_spelling') and not pipeline_config.matching('metron_spellings'):return False
         if (result.get('cover_match') or {}).get('comparison') in ('aligned','wraparound') and not pipeline_config.matching('cover_rule_v2'):
             return False
     return True
@@ -114,7 +120,8 @@ def can_search(name,row,old,schedule=None):
     hint=research.normalize(str(old.get('Publisher') or '')+' '+str(row.get('path','')))
     if name=='Metron':
         import metron
-        return metron.identity(row,old) is not None
+        if metron.identity(row,old) is not None:return True
+        return bool((metron.discovery_hint(row,old) or {}).get('rule'))
     if name=='ComicVine search':
         import comicvine_search
         return comicvine_search.can_search(row,old)
@@ -148,21 +155,21 @@ def nothing_can_search(row,old,schedule=None):
 _fingerprint=(None,None)
 
 
-def search_fingerprint():
+def search_fingerprint(missing=False):
     """What decided that nothing could search a comic: the matching rules, the switched-on sources and whether
     Google Lens cover search is on (v0.5.0 review F2: switching Lens back on must reach these comics, the ones a
     cover search is for). Kept until config.json changes: the catalog probe asks for it per waiting comic."""
     global _fingerprint
     import pipeline_config,metron,browser_search
     import gcd_offline
-    key=(pipeline_config.config_key(),gcd_offline.rules_stamp())
+    key=(pipeline_config.config_key(),gcd_offline.rules_stamp(),missing)
     if _fingerprint[0]==key:return dict(_fingerprint[1])
     sources=sorted(name for name in KEYS if pipeline_config.source_enabled(name))
     if 'Metron' in sources and 'ComicVine search' in sources:
         # The ComicVine name search can ask only comics Metron's own rules can (comicvine_search.can_search), so
         # with Metron on, switching it either way leaves every marker true and must not wake the marked comics.
         sources.remove('ComicVine search')
-    value={'rules':metron.rules_stamp(),'gcd_rules':gcd_offline.rules_stamp(),'sources':sources,
+    value={'rules':metron.rules_stamp(missing and 'Metron' in sources),'gcd_rules':gcd_offline.rules_stamp(),'sources':sources,
            'lens':bool(browser_search.settings().get('enabled'))}
     if not pipeline_config.scheduling('gcd_offline_miss_final'):
         # Option 5 switched off: markers set while it was on (a settled GCD miss counted as nothing left to ask)
@@ -172,7 +179,7 @@ def search_fingerprint():
     return dict(value)
 
 
-def due(previous,signature,version,statuses,new_leads=False,now=None):
+def due(previous,signature,version,statuses,new_leads=False,now=None,*,missing=False):
     now=time.time() if now is None else now
     if new_leads or previous.get('signature')!=signature or previous.get('version')!=version:return True
     import gcd_offline, pipeline_config
@@ -181,11 +188,16 @@ def due(previous,signature,version,statuses,new_leads=False,now=None):
             and pipeline_config.source_enabled('GCD offline') and gcd_offline.current()
             and gcd_attempt.get('rules')!=gcd_offline.rules_stamp()):return True
     if (previous.get('unsearchable') and previous.get('outcome')=='needs_identity_lookup' and not previous.get('hold')
-            and previous['unsearchable']==search_fingerprint()):
+            and previous['unsearchable']==search_fingerprint(missing)):
         return False  # Enrichment A: nothing can search it until its file, the sources or the rules change.
     import pipeline_config
     # A source switched off in config.json never makes a comic due again.
     attempts={name:a for name,a in previous.get('source_schedule',{}).items() if pipeline_config.source_enabled(name)}
+    if missing and previous.get('outcome')=='needs_identity_lookup' and not previous.get('hold'):
+        import metron
+        attempt=attempts.get('Metron',{})
+        if attempt.get('result')=='no_verified_match' and attempt.get('rules')!=metron.rules_stamp(True):
+            return True  # Revisit a previous miss once. Leave error and provider waits intact.
     if previous.get('retry_at',0)<=now:
         # An unchanged, unresolved comic cannot gain a match by repeating a pass
         # whose recorded sources are all still waiting. Keep legacy/no-schedule,
@@ -193,7 +205,7 @@ def due(previous,signature,version,statuses,new_leads=False,now=None):
         # New evidence, matcher changes and changed archives returned above.
         if (previous.get('outcome')=='needs_identity_lookup' and not previous.get('hold')
                 and attempts and all(name in attempts for name in KEYS if pipeline_config.source_enabled(name))
-                and all(not ready(name,a,statuses,now) for name,a in attempts.items())):
+                and all(not ready(name,a,statuses,now,missing=missing) for name,a in attempts.items())):
             return False
         return True
     if any(available_free_alternative(name,attempt,statuses,now) for name,attempt in attempts.items()):return True
@@ -209,14 +221,14 @@ def due(previous,signature,version,statuses,new_leads=False,now=None):
                for name,attempt in attempts.items())
 
 
-def ready(name,attempt,statuses,now):
+def ready(name,attempt,statuses,now,*,missing=False):
     if not attempt:return True  # Allow ordinary caches on a source's first attempt.
     if name=='GCD offline':
         import gcd_offline
         if gcd_offline.current() and attempt.get('rules')!=gcd_offline.rules_stamp():return True
     if name=='Metron' and attempt.get('result')=='no_verified_match':
         import metron
-        if attempt.get('rules')!=metron.rules_stamp():return True  # Enrichment B/C/D: new rules ask once more.
+        if attempt.get('rules')!=metron.rules_stamp(missing):return True  # New rules ask once more.
     if name=='ComicVine search' and attempt.get('result')=='no_verified_match':
         import comicvine_search
         if attempt.get('rules')!=comicvine_search.rules_stamp():return True  # Its identity or cover rules changed.

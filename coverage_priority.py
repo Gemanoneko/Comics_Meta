@@ -20,10 +20,33 @@ def path_key(path):
     return text.casefold()
 
 
-def written_paths(con):
+def written_paths(con, folder_history=None):
     # History is inserted after verified temporary XML/pages/CRC, replacement
     # and final readable metadata. Catalog status alone is not write history.
-    return {path_key(row[0]) for row in con.execute('SELECT DISTINCT path FROM history')}
+    if folder_history is None:
+        return {path_key(row[0]) for row in con.execute('SELECT DISTINCT path FROM history')}
+    written = set()
+    for path, latest in con.execute('SELECT path, MAX(id) FROM history GROUP BY path'):
+        key = path_key(path)
+        written.add(key)
+        folder = key.rpartition('\\')[0]
+        folder_history[folder] = max(latest, folder_history.get(folder, 0))
+    return written
+
+
+def neighbor_retry(row, previous):
+    """Only new evidence for this issue can override a settled Metron miss."""
+    attempt = previous.get('source_schedule', {}).get('Metron', {})
+    if (row.get('status') != 'missing' or not row.get('_folder_history')
+            or previous.get('outcome') != 'needs_identity_lookup' or previous.get('hold')
+            or attempt.get('result') != 'no_verified_match'
+            or attempt.get('folder_history') == row['_folder_history']):
+        return False
+    import metron, pipeline_config
+    if not pipeline_config.source_enabled('Metron') or not pipeline_config.matching('neighbor_issues'):
+        return False
+    hint = metron.discovery_hint(row, json.loads(row.get('metadata') or '{}')) or {}
+    return hint.get('rule') == 'neighbors' and hint.get('url') != attempt.get('neighbor_url')
 
 
 def pending_paths():
@@ -69,7 +92,21 @@ def lookup_flags(row, previous, statuses, version, saved, now):
     # A saved cover reading that agrees with the filename writes without waiting
     # for the comic's ordinary research retry.
     due = (upgrade or in_book.ready(row, saved, previous) or comicvine_answered_since_hold(previous, statuses, now)
-           or source_scheduling.due(schedule, signature, version, statuses, new_leads, now))
+           or source_scheduling.due(schedule, signature, version, statuses, new_leads, now,
+                                    missing=row.get('status') == 'missing'))
+    if neighbor_retry(row, previous):
+        # Share the dispatch signal with the existing Metron-only upgrade path.
+        # It drops only this source's negative, preserving every other wait.
+        return True, new_leads, True
+    if not due and row.get('status') == 'missing' and previous.get('outcome') == 'needs_identity_lookup':
+        import late_discovery, pipeline_config
+        options = pipeline_config.late_discovery()
+        # A preview may observe ordinary passes. It cannot start one.
+        if options and options['mode'] == 'write':
+            due = late_discovery.due(row, previous, previous.get('source_schedule', {}), options, now)
+        if not due and pipeline_config.memory_mode() == 'write':
+            import discovery_memory
+            due = bool(discovery_memory.pending(row,previous,previous.get('source_schedule',{}),'write',now))
     return due, new_leads, upgrade
 
 
@@ -215,7 +252,8 @@ def firstpass_folder(root, due, state, statuses, version, now):
         if not state.get('coverage_cursor'):
             state['coverage_probe_key'] = key
             state['coverage_retry_at'] = now + 60
-        written = written_paths(con)
+        folder_history = {}
+        written = written_paths(con, folder_history)
         scope, args = app.scope_filter(root)
         # Normalized history (legacy Windows extended paths and manual writes
         # included) is a keyed table, so each comic is one indexed lookup.
@@ -231,6 +269,8 @@ def firstpass_folder(root, due, state, statuses, version, now):
     for record in rows:
         row = dict(record)
         path = Path(row['path'])
+        row['_folder_history'] = folder_history.get(path_key(path.parent), 0)
+        row['_history'] = key['history']
         if str(path.parent) in due and path_key(path) not in pending and path_key(path) not in written:
             previous = json.loads(row['discovery_value']) if row['discovery_value'] else {}
             retries = [previous.get('retry_at',0), *(a.get('next_at',0) for a in previous.get('source_schedule',{}).values())]

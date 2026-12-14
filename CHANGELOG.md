@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.7.0] - 2026-12-14
+
+### Added
+
+- Unidentified comics can now be matched using alternate series spellings, collection labels, filename patterns, neighboring issues and unique matches when the year is missing. Metron still requires a verified cover.
+- Two read-only tools show why comics remain unidentified and preview evidence from printed pages and additional catalogs.
+- Optional discovery passes can use printed identifiers and previously verified series. They start disabled. Their preview modes leave comic files unchanged.
+- An optional cover comparison can suggest issues for review when a scan has different margins. It starts disabled and can never approve a metadata write because different editions can reuse artwork.
+
+### Changed
+
+- Discovery respects existing source and matching preferences and revisits unresolved files as relevant evidence changes.
+
 ## [v0.6.10] - 2026-11-22
 
 ### Fixed

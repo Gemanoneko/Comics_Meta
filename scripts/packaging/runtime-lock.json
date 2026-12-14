@@ -17,6 +17,20 @@
   },
   "wheels": [
     {
+      "name": "numpy",
+      "version": "2.5.0",
+      "filename": "numpy-2.5.0-cp314-cp314-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/f2/9e/4dd1459282229a72d92dece2ae9138e5cac94a72263a7ceb48f37434c925/numpy-2.5.0-cp314-cp314-win_amd64.whl",
+      "sha256": "ebb81d9d5443e0309d6c54894c3fbed74ad7da0714352a67b6d773cd189eae73"
+    },
+    {
+      "name": "opencv-python-headless",
+      "version": "5.0.0.93",
+      "filename": "opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/b8/88/763b967f7efd7226b82c9fae16d560cba049b1f0c036647e65c610fd636e/opencv_python_headless-5.0.0.93-cp37-abi3-win_amd64.whl",
+      "sha256": "829717b6a95554f273e49e357cee3b3a2a26b6f4842fbc1bed2b45bdd8f87e0e"
+    },
+    {
       "name": "Pillow",
       "version": "12.2.0",
       "filename": "pillow-12.2.0-cp314-cp314-win_amd64.whl",

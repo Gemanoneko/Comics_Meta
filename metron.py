@@ -92,7 +92,7 @@ def candidates(series,number,year):
 COVER_IMAGES = 3  # Enrichment D: archive images compared with each Metron cover.
 
 
-def verified_cover(path,url):
+def verified_cover(path,url, *, retain=None):
     """False, or what accepted the cover (v0.5.0 review F4): {'comparison': 'today'|'aligned'|'wraparound',
     'page': archive image 1-3}. 'today' is the comparison 0.4.1 used; the others are Enrichment D's."""
     import automatic,reverse_image,research_runtime
@@ -103,6 +103,9 @@ def verified_cover(path,url):
         with urllib.request.build_opener(NoRedirect()).open(url,timeout=25) as response:
             remote=response.read(20*1024*1024+1)
         if len(remote)>20*1024*1024:return False
+        if retain is not None:
+            retain.clear()
+            retain[url] = remote
         import pipeline_config
         if not pipeline_config.matching('cover_rule_v2'):
             local,_,_=reverse_image.cover(path,0)
@@ -234,12 +237,12 @@ def spelling_variants(series):
     return unique
 
 
-def search_names(series):
+def search_names(series, *, discovery=False):
     """Every (search name, series key, volume, start year, spelling) lookup tries, in order: name_variants
     (spelling None), then the option 2 spellings when matching.metron_spellings is on."""
     import pipeline_config
     names = [(name, key, volume, None, None) for name, key, volume in name_variants(series)]
-    if pipeline_config.matching('metron_spellings'):
+    if pipeline_config.matching('metron_spellings') or (discovery and pipeline_config.matching('discovery_spellings')):
         known = {(key, None) for _, key, _, _, _ in names}
         names += [entry for entry in spelling_variants(series) if (entry[1], entry[3]) not in known]
     return names
@@ -325,6 +328,40 @@ def unnumbered_book(path):
     return not NUMBERED_NAME.search(re.sub(r'\([^)]*\)|\[[^]]*\]', ' ', stem))
 
 
+def discovery_allowed(row, old):
+    """Additional discovery is confined to eligible archives without ComicInfo."""
+    import coverage_priority, gcd_offline
+    return (row.get('status') == 'missing' and not old and not gcd_offline.legends_path(row['path'])
+            and coverage_priority.language_eligible(row, old))
+
+
+def discovery_hint(row, old, *, catalog_db=None, index=None):
+    """An offline run or filename hint is only a Metron query, never evidence for a write."""
+    import pipeline_config
+    if not discovery_allowed(row, old) or not pipeline_config.source_enabled('GCD offline'):
+        return None
+    neighbors = pipeline_config.matching('neighbor_issues')
+    filenames = pipeline_config.matching('filename_patterns')
+    if not (neighbors or filenames):
+        return None
+    import discovery_candidates
+    return discovery_candidates.candidate(row, old, neighbors=neighbors, filenames=filenames,
+                                          catalog_db=catalog_db, index=index)
+
+
+def plain_issue(path, series, number):
+    """Only a plain numbered issue can try a search across all years."""
+    from pathlib import Path
+    from gcd_matching import BOOK_MARK
+    from discovery_candidates import RANGE
+    stem = Path(path).stem
+    return (bool(re.fullmatch(r'\d{1,3}', number)) and bool(re.search('[a-zA-Z]', series))
+            and not RANGE.search(Path(path).parent.name)
+            and not VOLUME_TAIL.search(series) and not BOOK_MARK.search(stem)
+            and not re.search(r'\b(?:vol(?:ume)?|v\d+|book|part|chapter|tome)\b|(?<!\d)(?:19|20)\d\d(?!\d)', stem, re.I)
+            and not BRACKETED_PART.search(stem))
+
+
 def identity(row, old):
     """(series, number, year, rule) Metron can search for this comic, or None.
 
@@ -343,7 +380,8 @@ def identity(row, old):
     year, rule = str(old.get('Year') or row.get('year') or ''), 'year'
     if not year and pipeline_config.matching('filename_year_formats'):
         year, rule = year_hints.filename_year(row['path']), 'filename_year'
-    if year and pipeline_config.matching('collection_label'):
+    if year and (pipeline_config.matching('collection_label') or
+                 (discovery_allowed(row, old) and pipeline_config.matching('discovery_collections'))):
         edition = collection_identity(row, series, number)
         if edition:
             return edition[0], edition[1], year, 'collection_label'
@@ -357,36 +395,60 @@ def identity(row, old):
         start = year_hints.folder_year(row['path'])
         if start:
             return series, number, start, 'folder_year'
+    if discovery_allowed(row, old):
+        if pipeline_config.matching('unique_yearless') and plain_issue(row['path'], series, number):
+            return series, number, '', 'unique_yearless'
+        return None
     if pipeline_config.matching('yearless'):
         return series, number, '', 'yearless'
     return None
 
 
-_stamp = (None, '')
+_stamp = (None, '', '')
 
 
-def rules_stamp():
+def rules_stamp(missing=False):
     """The matching rules in force; a Metron miss recorded under another stamp is asked once more.
     Kept until config.json changes: scheduling asks for it per comic, and each answer reads config.json."""
     global _stamp
     import pipeline_config
     key = pipeline_config.config_key()
-    if _stamp[0] == key:
-        return _stamp[1]
-    value = str(RULES_VERSION) + ':' + ','.join(name for name in sorted(pipeline_config.MATCHING_DEFAULTS) if pipeline_config.matching(name))
-    _stamp = (key, value)
-    return value
+    if _stamp[0] != key:
+        ordinary = pipeline_config.MATCHING_DEFAULTS.keys() - pipeline_config.DISCOVERY_DEFAULTS.keys()
+        value = str(RULES_VERSION) + ':' + ','.join(name for name in sorted(ordinary) if pipeline_config.matching(name))
+        discovery = ','.join(name for name in sorted(pipeline_config.DISCOVERY_DEFAULTS) if pipeline_config.matching(name))
+        _stamp = (key, value, value + (';discover1:' + discovery if discovery else ''))
+    return _stamp[2 if missing else 1]
 
 
 def year_agrees(item, rule, year):
     if rule == 'folder_year':
         return str((item.get('series') or {}).get('year_began') or '') == str(year)
-    if rule == 'yearless':
+    if rule in ('yearless', 'unique_yearless'):
         return True
     return str(item.get('cover_date') or '').startswith(str(year)+'-')
 
 
-def lookup(row, old):
+def fallback_identity(row, series, number, year, rule, hint):
+    """Only a year and run established independently of this Metron result qualify."""
+    from pathlib import Path
+    import pipeline_config
+    from gcd_matching import BOOK_MARK
+    path = Path(row['path'])
+    if (not pipeline_config.matching('restricted_orb') or not hint or hint.get('format') != 'issue'
+            or rule not in ('neighbors', 'filename', 'verified_alias', 'duplicate_pages')
+            or BOOK_MARK.search(str(path))
+            or re.search(r"\b(?:variant|facsimile|reprints?|printing|edition|raw cut|director['’]?s cut|remaster(?:ed)?|deluxe)\b",
+                         str(path), re.I)):
+        return None
+    start = hint.get('start')
+    if not start or not year:
+        return None
+    return dict(series=series, number=number, year=year, start=start, format='issue', title=path.stem,
+                series_id=hint.get('metron_series_id'), issue_id=hint.get('metron_issue_id'), volume=hint.get('volume'))
+
+
+def lookup(row, old, *, followup=None, review=None):
     """Accept a unique exact series/number/year candidate only after cover agreement.
 
     The series name is also searched in its punctuation and volume variants, and
@@ -398,19 +460,36 @@ def lookup(row, old):
     import research
     import automatic
     import reverse_image
-    found = identity(row, old)
-    if not token() or not found:
+    if not token():
+        return None
+    discovery = discovery_allowed(row, old)
+    if followup and not discovery:
+        return None
+    found = None if followup else identity(row, old)
+    hint = followup or (discovery_hint(row, old) if discovery and (not found or found[3] != 'collection_label') else None)
+    if hint:
+        if hint.get('conflict') or (not followup and not hint.get('start')) or not hint.get('year'):
+            return None
+        found = hint['series'], hint['number'], hint['year'], hint['rule']
+    if not found:
         return None
     series, number, year, rule = found
-    for name, key, volume, began, spelling in search_names(series):
-        if rule in ('folder_year', 'yearless'):
+    names = ([(series, research.series_key(series), None, None, None)] if followup
+             else search_names(series, discovery=discovery))
+    for name, key, volume, began, spelling in names:
+        if hint:
+            if began and str(began) != str(hint['start']):
+                continue
+            began = hint['start'] or None
+            volume = hint.get('volume') or volume
+        if rule in ('folder_year', 'yearless', 'unique_yearless'):
             import research_runtime
             with research_runtime.stage('Metron candidate search'):
                 payload = request('issue/', series_name=name, number=research.issue_number(number))  # Every year.
         else:
             payload = candidates(name,research.issue_number(number),year)
         # A truncated candidate list cannot establish uniqueness.
-        if payload.get('next'):
+        if payload.get('next') or payload.get('count', len(payload.get('results', []))) != len(payload.get('results', [])):
             return None
         named = [i for i in payload.get('results', []) if same_series(i, key, volume, began)]
         if named:
@@ -433,8 +512,12 @@ def lookup(row, old):
         return None
     candidate=matches[0]
     preview=candidate.get('image') or ''
+    expected = fallback_identity(row,series,number,year,rule,hint) if discovery and not spelling else None
+    retained = {}
+    def primary_cover(url):
+        return verified_cover(row['path'],url,retain=retained) if expected else verified_cover(row['path'],url)
     # primary holds what accepted the cover (verified_cover's record, v0.5.0 review F4), or a plain truth value.
-    primary=not preview or verified_cover(row['path'],preview)
+    primary=not preview or primary_cover(preview)
     detail = known.get(candidate['id'])
     if detail is None:
         with research_runtime.stage('Metron issue details'):
@@ -443,6 +526,44 @@ def lookup(row, old):
         or research.issue_number(detail.get('number')) != research.issue_number(number)
         or not year_agrees(detail, rule, year)):
         return None
+    expanded = hint or spelling or rule in ('unique_yearless', 'yearless', 'collection_label')
+    if expanded:
+        # A unique issue from a complete list must agree with its details,
+        # including the run. A year alone could belong to a different edition.
+        run = detail.get('series') or {}
+        listed = candidate.get('series') or {}
+        if (not run.get('year_began') or str(run['year_began']) != str(listed.get('year_began'))
+                or type(listed.get('id')) is not int or listed['id'] <= 0 or listed['id'] != run.get('id')
+                or (listed.get('volume') is not None and str(listed['volume']) != str(run.get('volume')))
+                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', detail.get('cover_date') or '')
+                or detail['cover_date'] != candidate.get('cover_date')
+                or (volume is not None and str(run.get('volume')) != str(volume))):
+            return None
+        from discovery_candidates import RANGE
+        from pathlib import Path
+        ranges = RANGE.findall(Path(row['path']).parent.name)
+        if ranges and (len(ranges) != 1 or not ranges[0][0] <= detail['cover_date'][:4] <= ranges[0][1]):
+            return None
+        if hint and (not followup or hint['source']=='GCD offline') and detail.get('gcd_id') and hint['url'] != f"https://www.comics.org/issue/{detail['gcd_id']}/":
+            return None
+        if followup:
+            import late_discovery
+            if followup.get('metron_series_id') and run['id'] != followup['metron_series_id']:
+                return None
+            if followup.get('metron_issue_id') and detail['id'] != followup['metron_issue_id']:
+                return None
+            if not late_discovery.detail_agrees(followup, detail):
+                return None
+        if rule != 'collection_label' and not (followup and followup['format']=='book'):
+            # Collections and reprints often reuse the original artwork. Even a
+            # perfect cover comparison cannot tell those editions apart.
+            kind = (run.get('series_type') or {}).get('name')
+            if (detail.get('reprints') or kind in COLLECTION_TYPES
+                    or re.search(r'\b(?:reprints?|facsimile|second printing|[2-9](?:nd|rd|th) printing)\b',
+                                 str(detail.get('title') or '') + ' ' + str(run.get('name') or ''), re.I)):
+                return None
+            if (hint or rule == 'unique_yearless') and kind not in ('Single Issue', 'Limited Series'):
+                return None
     if rule == 'unnumbered' and ((detail.get('series') or {}).get('series_type') or {}).get('name') not in ONE_ISSUE_TYPES:
         return None  # Issue 1 of an ordinary series is not what an unnumbered book is.
     if rule == 'collection_label':
@@ -453,7 +574,7 @@ def lookup(row, old):
                 or not edition or not subtitle_agrees(edition[2], detail.get('title'))):
             return None  # Volume N of a collection, of the binding the filename names, with no other title.
     url = detail.get('image') or ''
-    if primary and (not preview or url!=preview):primary=verified_cover(row['path'],url)
+    if primary and (not preview or url!=preview):primary=bool(url) and primary_cover(url)
     variant=None
     accepted=primary
     if not primary:
@@ -462,7 +583,21 @@ def lookup(row, old):
             found=verified_cover(row['path'],item['image'])
             if found:
                 variant,accepted=item,found;break
-        if not variant:return None
+        if not variant and expected and retained.get(url):
+            import restricted_cover
+            listed = candidate.get('series') or {}
+            run = detail.get('series') or {}
+            if (listed.get('id') == run.get('id') and listed.get('year_began') == run.get('year_began')
+                    and listed.get('volume') == run.get('volume') and candidate.get('cover_date') == detail.get('cover_date')):
+                research_runtime.research_checkpoint()
+                # A commemorative edition can share the original's artwork. This comparison
+                # can only populate review diagnostics, never cover proof or verified fields.
+                if restricted_cover.verify(row['path'], retained[url], expected, detail, enabled=True):
+                    if review is not None:
+                        review.update(outcome='review_only', comparison='restricted_orb',
+                                      issue_id=detail['id'], rule=rule, page=1)
+                return None
+        if not accepted:return None
     # Which cover accepted the write and how (v0.5.0 review F4), kept beside match_rule in the evidence and pass plan.
     cover_match=dict(accepted) if isinstance(accepted,dict) else {}
     cover_match['image']='variant: '+str(variant.get('name') or 'unnamed') if variant else 'primary'
@@ -476,4 +611,14 @@ def lookup(row, old):
     found = {'provider':'Metron','metadata_version':2,'match_rule':rule,'cover_match':cover_match,'fields':fields,'sources':[{'url':'https://metron.cloud/issue/'+str(detail['id'])+'/', 'title':detail.get('issue') or series+' #'+number, 'text':text,'scope':scope,'retrieved':time.time()}] if text else [],'status':'issue_verified'}
     if spelling:
         found['name_spelling'] = spelling  # Option 2: which spelling found the series, kept beside match_rule.
+    if expanded:
+        found['discovery'] = {'rule': rule, 'issue_id': detail['id']}
+        if followup:
+            if variant and followup.get('identifiers'):
+                return None  # The barcode belongs to the primary edition.
+            found['discovery'].update(source=followup['source'], url=followup['url'])
+            if followup.get('metron_series_id'):
+                found['discovery']['metron_series_id'] = followup['metron_series_id']
+        elif hint:
+            found['discovery'].update(gcd_url=hint['url'], series_id=hint['series_id'], start=hint['start'])
     return found
