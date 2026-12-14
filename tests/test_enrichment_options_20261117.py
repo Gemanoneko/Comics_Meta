@@ -15,7 +15,7 @@ from test_worker import scratch_directory
 
 
 def issue(id, name, number, date, began=None, kind=None, title='', volume=None, image=None):
-    series = {'name': name, 'year_began': began if began is not None else int(date[:4])}
+    series = {'id': id + 10000, 'name': name, 'year_began': began if began is not None else int(date[:4])}
     if volume is not None:
         series['volume'] = volume
     if kind:

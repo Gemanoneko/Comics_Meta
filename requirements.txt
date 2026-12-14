@@ -1,5 +1,6 @@
-# Exact pins, including every runtime dependency, so the embedded Python in the
-# packaged app installs the same set the live service runs today.
+# Base development environment. Packaging additionally pins the optional
+# restricted cover comparator in scripts/packaging/runtime-lock.json.
+# Development ORB tests use numpy==2.5.0 and opencv-python-headless==5.0.0.93.
 # Verified 2026-10-12 on Python 3.14.8, Windows x64. tests/test_requirements.py
 # fails when a pin is missing, loose, or differs from the installed version.
 Pillow==12.2.0

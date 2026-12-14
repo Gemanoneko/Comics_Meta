@@ -332,7 +332,8 @@ def lookahead_rows(rows,state,root,source_statuses,saved_for):
         if (language_eligible(candidate,old) and not old.get('Web') and not previous.get('hold')
                 and not saved.get('verified_evidence') and pipeline_config.source_enabled('Metron')
                 and source_scheduling.order(names,candidate,old)[0][0]=='Metron'
-                and source_scheduling.ready('Metron',schedule.get('Metron',{}),source_statuses,time.time())
+                and source_scheduling.ready('Metron',schedule.get('Metron',{}),source_statuses,time.time(),
+                                            missing=candidate.get('status') == 'missing')
                 and not source_scheduling.blocked(source_statuses.get('metron',{}),time.time())):
             import metron
             if metron.identity(candidate,old):candidates.append(candidate)  # Enrichment B/C: the lookup's own rules.
@@ -355,7 +356,12 @@ def _discover(root,coverage_only,lookahead,refine=False):
     with app.db() as con:
         scope,args=app.scope_filter(root)
         rows = [dict(r) for r in con.execute("SELECT * FROM comics WHERE status NOT IN ('absent','error','corrupted','unsupported') AND "+scope+' ORDER BY path',args)]
-        written=coverage_priority.written_paths(con)
+        folder_history = {}
+        written=coverage_priority.written_paths(con, folder_history)
+        history = max(folder_history.values(), default=0)
+    for row in rows:
+        row['_folder_history'] = folder_history.get(coverage_priority.path_key(Path(row['path']).parent), 0)
+        row['_history'] = history
     evidence={}
     def saved_for(path):
         key=str(Path(path).resolve())
@@ -366,8 +372,22 @@ def _discover(root,coverage_only,lookahead,refine=False):
     plan = PassPlan(root)  # Every comic queued in this pass shares one plan and one write cycle.
     import in_book
     import metron
+    import late_discovery, pipeline_config
+    late_options = pipeline_config.late_discovery()
+    late_remaining = late_discovery.MAX_PER_PASS
+    import discovery_memory
+    memory_mode = pipeline_config.memory_mode()
+    memory_remaining = 2
     candidates=lookahead_rows(rows,state,root,source_statuses,saved_for)
-    lookahead.configure(candidates if candidates and metron.token() else [],metron.lookup)
+    cover_reviews = {}
+    def lookup_with_review(target, metadata):
+        review = {}
+        result = metron.lookup(target, metadata, review=review)
+        if review:
+            cover_reviews[target['path']] = review
+        return result
+    metron_lookup = lookup_with_review if pipeline_config.matching('restricted_orb') else metron.lookup
+    lookahead.configure(candidates if candidates and metron.token() else [],metron_lookup)
     for row in rows:
         import pause_control
         if pause_control.requested():return True  # Retain a due folder; resume from persisted per-file state.
@@ -384,6 +404,8 @@ def _discover(root,coverage_only,lookahead,refine=False):
             return True  # Write this pass's plan; the folder continues in the next pass.
         lookahead.advance()
         old = json.loads(row['metadata'])
+        late_record = previous.get('late_discovery') if previous.get('signature') == signature else None
+        memory_record = previous.get('discovery_memory') if previous.get('signature') == signature else None
         eligible=language_eligible(row,old)
         if eligible:
             try:saved=read_credits_for_publisher(path,row,old,saved,signature,previous)
@@ -436,7 +458,7 @@ def _discover(root,coverage_only,lookahead,refine=False):
             rules=None
             if name=='Metron':
                 import metron
-                rules=metron.rules_stamp()  # A miss under older rules is asked once more.
+                rules=metron.rules_stamp(row.get('status') == 'missing')
             if name=='GCD offline':
                 import gcd_offline
                 rules=gcd_offline.rules_stamp()
@@ -450,6 +472,14 @@ def _discover(root,coverage_only,lookahead,refine=False):
             source_schedule[name]=source_scheduling.record(source_schedule.get(name,{}),result,exc,old,time.time(),replaceable,rules=rules,
                                                            long_miss=name in source_scheduling.LONG_MISS_SOURCES)
             if rules is not None:source_schedule[name]['rules']=rules
+            if (name == 'Metron' and row.get('status') == 'missing'
+                    and source_schedule[name]['result'] == 'no_verified_match'):
+                source_schedule[name]['folder_history'] = row['_folder_history']
+                if row['path'] in cover_reviews:
+                    source_schedule[name]['cover_review'] = cover_reviews[row['path']]
+                hint = metron.discovery_hint(row, old) or {}
+                if hint.get('rule') == 'neighbors':
+                    source_schedule[name]['neighbor_url'] = hint['url']
             attempts.append({'provider':name,'result':source_schedule[name]['result']})
             if exc:lookup_error=record_failure(lookup_error,provider_waits,name,exc)
         import pipeline_config
@@ -457,8 +487,9 @@ def _discover(root,coverage_only,lookahead,refine=False):
             # Metron is asked before ComicVine (20-second spacing, hourly budget).
             import metron
             if (pipeline_config.source_enabled('Metron')
-                    and source_scheduling.ready('Metron',source_schedule.get('Metron',{}),source_statuses,time.time())):
-                metron_first=[('Metron',lambda row,old:metron.lookup(row,old) if metron.token() else None)]
+                    and source_scheduling.ready('Metron',source_schedule.get('Metron',{}),source_statuses,time.time(),
+                                                missing=row.get('status') == 'missing')):
+                metron_first=[('Metron',lambda row,old:metron_lookup(row,old) if metron.token() else None)]
                 try:external=research_runtime.first_verified(metron_first,row,old,completed,accept=useful)
                 except pause_control.PauseRequested:return True
                 if external:
@@ -523,7 +554,7 @@ def _discover(root,coverage_only,lookahead,refine=False):
         if (not found or not old.get('Summary')) and not external and not wait_only:
             import providers, open_library, getcomics, publisher_catalogs, metron, gcd_offline
             # While a conflict stands or is unchecked, web-verified sources need a named creator and an agreeing cover.
-            sources=[('Metron',lambda row,old:lookahead.result(row,old,metron.lookup) if metron.token() else None),
+            sources=[('Metron',lambda row,old:lookahead.result(row,old,metron_lookup) if metron.token() else None),
                      ('GCD offline',gcd_offline.lookup),
                      ('GCD',providers.gcd_lookup),('Google Books',providers.google_lookup),('Open Library local index',open_library.lookup),
                      ('Dark Horse',lambda row,old:publisher_catalogs.lookup(row,old,'darkhorse_catalog',strict=strict)),
@@ -535,7 +566,8 @@ def _discover(root,coverage_only,lookahead,refine=False):
             for name,lookup in sources:
                 if not pipeline_config.source_enabled(name):
                     attempts.append({'provider':name,'result':'switched_off'})
-                elif source_scheduling.ready(name,source_schedule.get(name,{}),source_statuses,time.time()):ready.append((name,lookup))
+                elif source_scheduling.ready(name,source_schedule.get(name,{}),source_statuses,time.time(),
+                                             missing=row.get('status') == 'missing'):ready.append((name,lookup))
                 else:attempts.append({'provider':name,'result':'scheduled_wait','next_at':source_schedule[name]['next_at']})
             batch.progress(phase='Automatic metadata lookup',detail='Researching up to two sources for '+path.name)
             try:external=research_runtime.first_verified(ready,row,old,completed,accept=useful)
@@ -618,6 +650,27 @@ def _discover(root,coverage_only,lookahead,refine=False):
                 if book:
                     entry=queue_in_book(plan,path,row,saved,signature,previous,book,record=False)
                     outcome='queued'
+            if not external and not book and not strict and memory_mode and memory_remaining:
+                memory_pending = discovery_memory.pending(row,previous,source_schedule,memory_mode,time.time())
+                if memory_pending:
+                    memory_remaining -= 1
+                    try:
+                        external, memory_record = discovery_memory.run(row,memory_pending,memory_mode)
+                    except pause_control.PauseRequested:
+                        return True
+                    if external:
+                        research.save_evidence(path,external)
+                        outcome='web_issue_found'
+            if (not external and not book and not strict and late_options and late_remaining
+                    and late_discovery.due(row, previous, source_schedule, late_options, time.time())):
+                late_remaining -= 1
+                try:
+                    external, late_record = late_discovery.run(row, previous, saved, late_options)
+                except pause_control.PauseRequested:
+                    return True
+                if external:
+                    research.save_evidence(path, external)
+                    outcome = 'web_issue_found'
             if not external and not book:
                 queue_cover_search(row)
         from html import unescape
@@ -679,7 +732,10 @@ def _discover(root,coverage_only,lookahead,refine=False):
                 if external.get('name_spelling'):extra=dict(extra,name_spelling=external['name_spelling'])  # Option 2 (2026-11-17).
                 if external.get('name_search'):extra=dict(extra,name_search=external['name_search'])  # ComicVine name search (2026-11-18).
                 if external.get('cover_match'):extra=dict(extra,cover_match=external['cover_match'])  # Which cover check accepted it (review F4).
+                if external.get('discovery'):extra=dict(extra,discovery=external['discovery'])
                 fields['Notes']='Automatic verified lookup: '+external.get('provider','web research')+'. Issue or edition identity checked against the source. Sources: '+', '.join(s['url'] for s in external['sources'])+('\n'+note if note else '')
+                if external.get('match_rule') in ('verified_alias','duplicate_pages'):
+                    fields['Notes'] += '\n' + discovery_memory.DERIVED
                 if external.get('attribution'):fields['Notes']+='\n'+external['attribution']
                 entry=plan.add(path,changes,fields,'Verified issue-wide web fields.',signature=signature,**extra)
                 outcome='queued'
@@ -745,11 +801,13 @@ def _discover(root,coverage_only,lookahead,refine=False):
         # A Summary-only plan during a conflict still leaves the comic unresolved.
         state['checked'][str(path)] = {'version':MATCHER_VERSION,'metron_metadata_version':2,'signature':signature,'outcome':'identity_conflict' if conflict else outcome,'retry_at':retry,'cover_leads':saved.get('reverse_image_matches'),'provider_waits':provider_waits,'source_schedule':source_schedule,'error':lookup_error[:2000] if lookup_error else None}
         if hold:state['checked'][str(path)]['hold'] = hold_record
+        if late_record:state['checked'][str(path)]['late_discovery'] = late_record
+        if memory_record:state['checked'][str(path)]['discovery_memory'] = memory_record
         if (outcome=='needs_identity_lookup' and not hold and not conflict and not match and not dead_web
                 and not external and cover_read and source_scheduling.nothing_can_search(row,old,source_schedule)):
             # Enrichment A (Sergei 2026-10-26): no switched-on source can ask anything for this comic and its cover
             # has been read, so it is not passed again until its file, the sources or the matching rules change.
-            state['checked'][str(path)]['unsearchable'] = source_scheduling.search_fingerprint()
+            state['checked'][str(path)]['unsearchable'] = source_scheduling.search_fingerprint(row.get('status') == 'missing')
         if dead_web:
             state['checked'][str(path)]['dead_link'] = match.group(1)  # Failure-filter spec R1: ComicVine answered Object Not Found.
             state['checked'][str(path)]['detail'] = ('Web names ComicVine issue '+match.group(1)+', which ComicVine reports does not exist; check the Web link. '

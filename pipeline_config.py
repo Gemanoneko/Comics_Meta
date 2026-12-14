@@ -55,8 +55,28 @@ MATCHING_DEFAULTS = {
 }
 
 
+DISCOVERY_DEFAULTS = {
+    'restricted_orb': False,
+    'discovery_spellings': True,
+    'discovery_collections': True,
+    'unique_yearless': True,
+    'neighbor_issues': True,
+    'filename_patterns': True,
+}
+MATCHING_DEFAULTS.update(DISCOVERY_DEFAULTS)
+
+
 def matching(name):
-    value = section('matching').get(name)
+    settings = section('matching')
+    value = settings.get(name)
+    if name in DISCOVERY_DEFAULTS:
+        # Keep explicit user opt-outs when upgrading. The older switches still
+        # govern enrichment of comics which already have metadata.
+        legacy = {'discovery_spellings':'metron_spellings', 'discovery_collections':'collection_label',
+                  'unique_yearless':'yearless'}.get(name)
+        if legacy and settings.get(legacy) is False:
+            return False
+        return value if isinstance(value, bool) else DISCOVERY_DEFAULTS[name]
     return value if isinstance(value, bool) else MATCHING_DEFAULTS[name]
 
 
@@ -101,6 +121,22 @@ def lens_enabled():
 
 def source_enabled(name):
     return name not in disabled_sources()
+
+
+def late_discovery():
+    """Opt-in pass over ordinary misses. Only an explicit 'write' can make a plan."""
+    settings = section('late_discovery')
+    mode = settings.get('mode')
+    if mode not in ('preview', 'write') or not source_enabled('Metron'):
+        return None
+    return dict(mode=mode, use_model=settings.get('use_model') is True,
+                online=mode == 'preview' and settings.get('online') is True)
+
+
+def memory_mode():
+    """Verified repeats are opt-in. Preview observes ordinary misses only."""
+    mode = section('discovery_memory').get('mode')
+    return mode if mode in ('preview', 'write') and source_enabled('Metron') else None
 
 
 def inventory_interval():
